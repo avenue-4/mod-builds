@@ -189,11 +189,15 @@ jobs:
           # the registry's local worker packs it (app/build_queue.py, pack_release), so every target gives the same bytes.
           folder, module, output = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
           readme = re.compile(r"^(?:readme\.[a-z]{2}(?:[-_][a-z]{2})?|readme/[a-z]{2}(?:[-_][a-z]{2})?)\.(?:md|markdown)\Z", re.I)
+          # The folders `avenue mod pack` ships with the code; theme/ only for a mod.toml with a [ui] section.
+          manifest = folder / "mod.toml"
+          ui = manifest.is_file() and re.search(r"(?m)^\s*(\[\[?\s*ui\s*[.\]]|ui\s*[.=])", manifest.read_text(encoding="utf-8", errors="replace"))
+          content = ("shaders", "assets", "ui") + (("theme",) if ui else ())
           files = {"mod.wasm": pathlib.Path(module).read_bytes()} if module else {}
           for path in sorted(p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()):
               name = path.relative_to(folder).as_posix()
               top, _, rest = name.partition("/")
-              if (name == "mod.toml" or (top == "locales" and "/" not in rest and rest.endswith(".toml") and len(rest) > 5)
+              if (name == "mod.toml" or (top in content and rest) or (top == "locales" and "/" not in rest and rest.endswith(".toml") and len(rest) > 5)
                       or name.lower() in ("readme.md", "readme.markdown", "readme") or readme.match(name)):
                   files[name] = path.read_bytes()
           output.parent.mkdir(parents=True, exist_ok=True)
