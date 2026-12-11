@@ -1,0 +1,425 @@
+# Avenue mod build on GitHub Actions (app/build_queue.py, provider `github_actions`).
+#
+# Copy this file to `.github/workflows/build-mod.yml` in the repository named by AVENUE_GH_BUILD_REPO and add the
+# repository secret AVENUE_BUILD_CALLBACK_SECRET (the same value as the registry's). The registry starts it with
+# `POST /repos/{owner}/{repo}/actions/workflows/build-mod.yml/dispatches` and gets every step back through the
+# signed callback: `X-Avenue-Build-Signature: sha256=<HMAC-SHA256 of "<timestamp>.<body>">`.
+#
+# Three jobs, so the mod's own code never runs next to the secret:
+#   start   reports `building` (holds the secret, runs nothing from the mod).
+#   build   clones the public source and builds the crate in the release's folder (`source_repo_path`, the root
+#           when empty) for the target (no secret, read-only token, nothing persisted but the artifact, the build
+#           log and quality.json). The repository's own `.cargo/config.toml` and `.cargo/config` files are deleted
+#           first: a build never runs a wrapper, linker or registry the repository names.
+#   report  downloads the artifact, hashes it, reports `scanning`, uploads the release package (below), scans the
+#           artifact with avenue-scan and reports the outcome with the quality metrics (or `failed` when the build
+#           job did not succeed).
+#
+# Release packages: the build job also packs the release's `.citymod` (mod.toml, the built mod.wasm of a wasm mod,
+# `locales/<tag>.toml` and the READMEs of the release's folder) the way the registry's local worker does, and the
+# report job uploads it, signed like a callback, to `package_url`. The registry sets that input only for the build
+# of a release the creator CLI published; for any other build it is empty and nothing is uploaded.
+#
+# Quality metrics (app/quality_score.py): after the build, the build job counts cargo clippy's warnings, the public
+# items cargo doc reports under missing_docs, the line coverage cargo llvm-cov measures on the host, and the README
+# languages in the source (README.<locale>.md, readme/<locale>.md). A measurement that fails is left out of
+# quality.json and the registry scores that criterion as not reported; it never fails the build.
+#
+# The optional repository variable AVENUE_SCAN_REPO names the Avenue repository avenue-scan is installed from.
+# When the scanner cannot run, the build is reported as needing review: it is never published unscanned.
+name: Avenue mod build
+run-name: "Avenue build ${{ inputs.job_id }}: ${{ inputs.mod_slug }} (${{ inputs.target }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Build job id on the registry
+        required: true
+        type: string
+      mod_slug:
+        description: The mod's slug
+        required: true
+        type: string
+      kind:
+        description: wasm or native
+        required: true
+        type: string
+      target:
+        description: wasm32, macos-arm64, macos-x86_64, windows-x86_64 or linux-x86_64
+        required: true
+        type: string
+      source_repo_url:
+        description: Public https address of the mod's source repository
+        required: true
+        type: string
+      source_commit_sha:
+        description: Commit to build (empty for the default branch)
+        required: false
+        default: ""
+        type: string
+      source_repo_path:
+        description: The mod's folder inside the repository (empty for the root)
+        required: false
+        default: ""
+        type: string
+      callback_url:
+        description: The registry's callback for this job
+        required: true
+        type: string
+      package_url:
+        description: Where the release package goes (empty when the build is not a CLI release's)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: avenue-build-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  JOB_ID: ${{ inputs.job_id }}
+  TARGET: ${{ inputs.target }}
+  CALLBACK_URL: ${{ inputs.callback_url }}
+  PACKAGE_URL: ${{ inputs.package_url }}
+
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Report building
+        env:
+          AVENUE_BUILD_CALLBACK_SECRET: ${{ secrets.AVENUE_BUILD_CALLBACK_SECRET }}
+        run: |
+          set -euo pipefail
+          body=$(jq -cn --argjson id "$JOB_ID" --arg run "$GITHUB_RUN_ID" \
+            '{job_id: $id, status: "building", external_run_id: $run}')
+          ts=$(date +%s)
+          sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$AVENUE_BUILD_CALLBACK_SECRET" -r | cut -d' ' -f1)
+          curl -fsS --retry 3 -X POST "$CALLBACK_URL" -H "Content-Type: application/json" \
+            -H "X-Avenue-Build-Timestamp: $ts" -H "X-Avenue-Build-Signature: sha256=$sig" --data-binary "$body"
+
+  build:
+    needs: start
+    # macOS builds both architectures on Apple Silicon (x86_64 by cross-compiling with the Xcode SDK).
+    runs-on: ${{ fromJSON('{"wasm32":"ubuntu-24.04","linux-x86_64":"ubuntu-24.04","macos-arm64":"macos-15","macos-x86_64":"macos-15","windows-x86_64":"windows-2022"}')[inputs.target] }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_REPO_URL: ${{ inputs.source_repo_url }}
+      SOURCE_COMMIT_SHA: ${{ inputs.source_commit_sha }}
+      SOURCE_REPO_PATH: ${{ inputs.source_repo_path }}
+      KIND: ${{ inputs.kind }}
+    steps:
+      - name: Pick the Rust target
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            wasm32) triple=wasm32-unknown-unknown; pattern='*.wasm' ;;
+            linux-x86_64) triple=x86_64-unknown-linux-gnu; pattern='lib*.so' ;;
+            macos-arm64) triple=aarch64-apple-darwin; pattern='lib*.dylib' ;;
+            macos-x86_64) triple=x86_64-apple-darwin; pattern='lib*.dylib' ;;
+            windows-x86_64) triple=x86_64-pc-windows-msvc; pattern='*.dll' ;;
+            *) echo "unknown target: $TARGET" >&2; exit 1 ;;
+          esac
+          echo "TRIPLE=$triple" >> "$GITHUB_ENV"
+          echo "PATTERN=$pattern" >> "$GITHUB_ENV"
+
+      - name: Clone the public source
+        run: |
+          set -euo pipefail
+          case "$SOURCE_REPO_URL" in https://*) ;; *) echo "only https sources are built" >&2; exit 1 ;; esac
+          git -c core.autocrlf=false -c protocol.allow=never -c protocol.https.allow=always \
+            clone --depth 1 --no-tags -- "$SOURCE_REPO_URL" src
+          if [ -n "$SOURCE_COMMIT_SHA" ]; then
+            git -C src -c protocol.allow=never -c protocol.https.allow=always fetch --depth 1 origin "$SOURCE_COMMIT_SHA"
+            git -C src checkout --detach "$SOURCE_COMMIT_SHA"
+          fi
+          echo "built from $(git -C src rev-parse HEAD)" | tee build.log
+          folder='^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})*$'
+          if [ -n "$SOURCE_REPO_PATH" ] && ! printf '%s' "$SOURCE_REPO_PATH" | grep -Eq "$folder"; then
+            echo "source_repo_path is not a folder of the repository" | tee -a build.log
+            exit 1
+          fi
+          find src \( -path '*/.cargo/config.toml' -o -path '*/.cargo/config' \) -type f -delete
+          mod_dir="src${SOURCE_REPO_PATH:+/$SOURCE_REPO_PATH}"
+          if [ ! -f "$mod_dir/Cargo.toml" ]; then
+            echo "no Cargo.toml in ${SOURCE_REPO_PATH:-the repository root}" | tee -a build.log
+            exit 1
+          fi
+          echo "MOD_DIR=$mod_dir" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$PWD/target" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target "$TRIPLE"
+          cargo +stable build --release --locked --target "$TRIPLE" --manifest-path "$MOD_DIR/Cargo.toml" 2>&1 | tee -a build.log
+          mkdir -p out
+          shopt -s nullglob
+          files=(target/"$TRIPLE"/release/$PATTERN)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "expected one $PATTERN, the build produced ${#files[@]}" | tee -a build.log
+            exit 1
+          fi
+          cp "${files[0]}" out/
+
+      - name: Pack the release
+        if: env.PACKAGE_URL != ''
+        run: |
+          set -euo pipefail
+          module=""
+          if [ "$KIND" = wasm ]; then module=$(find out -type f | head -n 1); fi
+          py=$(command -v python3 || command -v python)
+          cat > "$RUNNER_TEMP/pack.py" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import zipfile
+
+          # pack.py <release folder> <built module, or "" for a native mod> <output>: the release's .citymod, packed the way
+          # the registry's local worker packs it (app/build_queue.py, pack_release), so every target gives the same bytes.
+          folder, module, output = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
+          readme = re.compile(r"^(?:readme\.[a-z]{2}(?:[-_][a-z]{2})?|readme/[a-z]{2}(?:[-_][a-z]{2})?)\.(?:md|markdown)\Z", re.I)
+          files = {"mod.wasm": pathlib.Path(module).read_bytes()} if module else {}
+          for path in sorted(p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()):
+              name = path.relative_to(folder).as_posix()
+              top, _, rest = name.partition("/")
+              if (name == "mod.toml" or (top == "locales" and "/" not in rest and rest.endswith(".toml") and len(rest) > 5)
+                      or name.lower() in ("readme.md", "readme.markdown", "readme") or readme.match(name)):
+                  files[name] = path.read_bytes()
+          output.parent.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+              for name in sorted(files):
+                  entry = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+                  entry.compress_type = zipfile.ZIP_DEFLATED
+                  entry.external_attr = 0o644 * 65536  # -rw-r--r--
+                  archive.writestr(entry, files[name])
+          PY
+          "$py" -I "$RUNNER_TEMP/pack.py" "$MOD_DIR" "$module" package/release.citymod
+
+      - name: Install the measuring tools
+        continue-on-error: true
+        run: rustup component add --toolchain stable --target "$TRIPLE" clippy llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure quality
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          manifest="$MOD_DIR/Cargo.toml"
+          count() { jq -s "$1" "$2" 2>/dev/null || echo null; }
+          # Warnings in the mod's own code (dependencies build with capped lints); rustc's "N warnings emitted"
+          # summary has no span and is not counted.
+          warnings=null
+          if cargo +stable clippy --release --locked --target "$TRIPLE" --manifest-path "$manifest" \
+              --message-format=json > clippy.json 2>> build.log; then
+            warnings=$(count '[.[] | select(.reason == "compiler-message" and .message.level == "warning"
+              and (.message.spans | length) > 0)] | length' clippy.json)
+          fi
+          missing=null
+          if RUSTDOCFLAGS="-W missing_docs" cargo +stable doc --no-deps --locked --target "$TRIPLE" \
+              --manifest-path "$manifest" --message-format=json > doc.json 2>> build.log; then
+            missing=$(count '[.[] | select(.reason == "compiler-message" and .message.code.code? == "missing_docs")]
+              | length' doc.json)
+          fi
+          coverage=null
+          if command -v cargo-llvm-cov >/dev/null \
+              && cargo +stable llvm-cov --locked --manifest-path "$manifest" --json --summary-only \
+              --output-path cov.json >> build.log 2>&1; then
+            coverage=$(count '.[0].data[0].totals.lines.percent' cov.json)
+          fi
+          shopt -s nullglob nocaseglob
+          locales=()
+          [ -f "$MOD_DIR/README.md" ] && locales+=(en)
+          for f in "$MOD_DIR"/README.*.md "$MOD_DIR"/readme/*.md; do
+            name=$(basename "$f" .md)
+            locales+=("${name#*.}")
+          done
+          shopt -u nocaseglob
+          printf '%s\n' "${locales[@]}" | jq -R . | jq -sc \
+            --argjson warnings "$warnings" --argjson missing "$missing" --argjson coverage "$coverage" \
+            '{cargo_warnings: $warnings, missing_docs: $missing, coverage_pct: $coverage,
+              readme_locales: (map(select(length > 0)) | unique | .[:12])} | with_entries(select(.value != null))' \
+            > quality.json
+          cat quality.json | tee -a build.log
+
+      - name: Keep the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avenue-build-${{ inputs.job_id }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Keep the release package
+        if: env.PACKAGE_URL != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: avenue-package-${{ inputs.job_id }}
+          path: package/release.citymod
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Keep the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: avenue-build-log-${{ inputs.job_id }}
+          path: |
+            build.log
+            quality.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  report:
+    needs: [start, build]
+    if: always() && needs.start.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AVENUE_BUILD_CALLBACK_SECRET: ${{ secrets.AVENUE_BUILD_CALLBACK_SECRET }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      KIND: ${{ inputs.kind }}
+      AVENUE_SCAN_REPO: ${{ vars.AVENUE_SCAN_REPO || 'https://github.com/alessandro-amos/avenue' }}
+    steps:
+      - name: Callback helper
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/callback.sh" <<'SH'
+          # callback <json body>: POST it to the registry, signed.
+          callback() {
+            local body="$1" ts sig
+            ts=$(date +%s)
+            sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$AVENUE_BUILD_CALLBACK_SECRET" -r | cut -d' ' -f1)
+            curl -fsS --retry 3 -X POST "$CALLBACK_URL" -H "Content-Type: application/json" \
+              -H "X-Avenue-Build-Timestamp: $ts" -H "X-Avenue-Build-Signature: sha256=$sig" --data-binary "$body"
+          }
+          SH
+
+      - name: Fetch the build log
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: avenue-build-log-${{ inputs.job_id }}
+          path: log
+
+      - name: Report a failed build
+        if: needs.build.result != 'success'
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/callback.sh"
+          log=$(tail -c 16000 log/build.log 2>/dev/null || true)
+          callback "$(jq -cn --argjson id "$JOB_ID" --arg run "$GITHUB_RUN_ID" --arg log "$log" \
+            --arg err "The build job ended with: $BUILD_RESULT" \
+            '{job_id: $id, status: "failed", external_run_id: $run, log_excerpt: $log, error_message: $err}')"
+
+      - name: Fetch the artifact
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: avenue-build-${{ inputs.job_id }}
+          path: artifact
+
+      - name: Report scanning
+        if: needs.build.result == 'success'
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/callback.sh"
+          file=$(find artifact -type f | head -n 1)
+          sha=$(sha256sum "$file" | cut -d' ' -f1)
+          echo "ARTIFACT=$file" >> "$GITHUB_ENV"
+          echo "ARTIFACT_SHA256=$sha" >> "$GITHUB_ENV"
+          callback "$(jq -cn --argjson id "$JOB_ID" --arg run "$GITHUB_RUN_ID" --arg sha "$sha" \
+            '{job_id: $id, status: "scanning", external_run_id: $run, artifact_sha256: $sha}')"
+
+      - name: Fetch the release package
+        if: needs.build.result == 'success' && env.PACKAGE_URL != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: avenue-package-${{ inputs.job_id }}
+          path: package
+
+      - name: Upload the release package
+        if: needs.build.result == 'success'
+        run: |
+          set -euo pipefail
+          package=package/release.citymod
+          if [ -n "$PACKAGE_URL" ] && [ -f "$package" ]; then
+            ts=$(date +%s)
+            sig=$({ printf '%s.' "$ts"; cat "$package"; } | openssl dgst -sha256 -hmac "$AVENUE_BUILD_CALLBACK_SECRET" -r | cut -d' ' -f1)
+            code=$(curl -sS --retry 3 -o package.json -w '%{http_code}' -X POST "$PACKAGE_URL" \
+              -H "Content-Type: application/vnd.avenue.citymod+zip" \
+              -H "X-Avenue-Build-Timestamp: $ts" -H "X-Avenue-Build-Signature: sha256=$sig" \
+              --data-binary "@$package" || true)
+            # The outcome goes into the log the `published` callback carries.
+            mkdir -p log
+            case "$code" in
+              200|201) echo "the registry keeps the release package" | tee -a log/build.log ;;
+              *) echo "the registry did not keep the release package (HTTP $code): $(head -c 2000 package.json 2>/dev/null)" \
+                   | tee -a log/build.log ;;
+            esac
+          elif [ -n "$PACKAGE_URL" ]; then
+            mkdir -p log
+            echo "the build packed no release package" | tee -a log/build.log
+          fi
+
+      - name: Cache avenue-scan
+        if: needs.build.result == 'success'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/avenue-scan
+          key: avenue-scan-${{ runner.os }}-${{ vars.AVENUE_SCAN_REPO || 'default' }}
+
+      - name: Scan and report the outcome
+        if: needs.build.result == 'success'
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/callback.sh"
+          if ! command -v avenue-scan >/dev/null; then
+            cargo install --locked --git "$AVENUE_SCAN_REPO" avenue-scan || true
+          fi
+          mkdir -p scan
+          if [ "$KIND" = wasm ]; then cp "$ARTIFACT" scan/mod.wasm; else cp "$ARTIFACT" scan/; fi
+          verdict=manual_review_required
+          warnings='["the scanner could not run on the build runner"]'
+          settings=null  # avenue-scan's settings_schema: the settings the built module declares
+          if command -v avenue-scan >/dev/null; then
+            set +e
+            avenue-scan --json --kind "$KIND" scan > scan.json
+            code=$?
+            set -e
+            case "$code" in
+              0) verdict=clean ;;
+              2) verdict=manual_review_required ;;
+              3) verdict=rejected ;;
+            esac
+            warnings=$(jq -c '[.findings[]? | select(.severity != "info") | ((.code // .rule // "") + " " + (.message // ""))] | .[:20]' scan.json 2>/dev/null || echo '[]')
+            settings=$(jq -c '.settings_schema // null' scan.json 2>/dev/null || echo null)
+          fi
+          # The build job's measurements (cargo_warnings, missing_docs, coverage_pct, readme_locales), or null.
+          quality=$(jq -cs 'if length == 1 and (.[0] | type) == "object"
+            then .[0] | {cargo_warnings, missing_docs, coverage_pct, readme_locales} | with_entries(select(.value != null))
+            else null end' log/quality.json 2>/dev/null || echo null)
+          log=$(tail -c 16000 log/build.log 2>/dev/null || true)
+          callback "$(jq -cn --argjson id "$JOB_ID" --arg run "$GITHUB_RUN_ID" --arg sha "$ARTIFACT_SHA256" \
+            --arg verdict "$verdict" --argjson warnings "$warnings" --argjson settings "$settings" --arg log "$log" \
+            --argjson quality "$quality" \
+            '{job_id: $id, status: "published", external_run_id: $run, artifact_sha256: $sha,
+              scan_verdict: $verdict, scan_warnings: $warnings, settings_schema: $settings,
+              quality_metrics: $quality, log_excerpt: $log}')"
